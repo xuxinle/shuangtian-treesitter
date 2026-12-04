@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "kind": "library",
   "cxx_standard": 23,
-  "//framework": "霜天框架。默认指向与 gebai 仓库相邻的位置；\n本地构建前按你的目录结构调整，或让引用本包的工程传入自己的 framework。",
-  "framework": {
-    "path": "../gebai/shuangtian"
+  "//framework": "霜天框架根（含 st.pkg 的目录）。本包不写死它——写死相对路径意味着别人拉下来必须先摆成作者那套目录结构，而这是一个可独立发布的包。构建时用环境变量指定：SHUANGTIAN_PROJECT=/path/to/shuangtian；本机临时跑也可以把 //framework_path_example 那段取消注释并改成实际路径（不要提交）。",
+  "//framework_path_example": {
+    "path": "/path/to/shuangtian"
   },
   "include_dirs": [
     "include"
@@ -32,7 +32,15 @@
   "targets": {
     "st_treesitter": {
       "kind": "library",
-      "//": "库产物（静态库）。消费者把它当依赖引用时，链接它即可。"
+      "//": "库产物（静态库）。消费者把它当依赖引用时，链接它即可。",
+      "//optional": "⚠ 这里**必须**给可选源与可选包含目录。\n\n库自身的 `src/treesitter.cpp` 用 `__has_include(\"tree_sitter/api.h\")` 探测依赖：\n探测不到就编成降级版（`available()` 恒为 false，一切返回空）。\n\n实测代价（干净 clone）：只在 example 目标上给这两个字段，库自己就看不到头，\n于是编出来的是一个**永远什么都不做**的库——而 example 仍然跑、\n仍然输出「一致」、仍然退 0 退出码（两边都空 → 空 == 空）。",
+      "optional_sources": [
+        "tree-sitter/lib/src/lib.c"
+      ],
+      "optional_include_dirs": [
+        "tree-sitter/lib/include",
+        "tree-sitter/lib/src"
+      ]
     },
     "smoke": {
       "kind": "executable",
@@ -44,7 +52,8 @@
         "tree-sitter-c/src/parser.c"
       ],
       "optional_include_dirs": [
-        "tree-sitter-c/src"
+        "tree-sitter-c/src",
+        "tree-sitter/lib/include"
       ],
       "libraries": [
         "st_treesitter"
@@ -62,7 +71,8 @@
         "tree-sitter-cpp/src/scanner.c"
       ],
       "optional_include_dirs": [
-        "tree-sitter-cpp/src"
+        "tree-sitter-cpp/src",
+        "tree-sitter/lib/include"
       ],
       "libraries": [
         "st_treesitter"
@@ -81,7 +91,8 @@
         "tree-sitter-cpp/src/scanner.c"
       ],
       "optional_include_dirs": [
-        "tree-sitter-cpp/src"
+        "tree-sitter-cpp/src",
+        "tree-sitter/lib/include"
       ],
       "libraries": [
         "st_treesitter"
