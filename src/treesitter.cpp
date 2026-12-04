@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
-// force-rebuild-5
+#include <string>
 
 // ─────────────────────────────────────────────────────────────────────
 // 依赖探测：tree-sitter 是**可选**依赖（`deps/tree-sitter/`，不入库）。
@@ -244,6 +244,127 @@ auto parse(const Language& language, std::string_view source) -> Tree {
   return tree;
 }
 
+
+// ─────────────────────────────────────────────────────────────────────
+// 增量解析
+// ─────────────────────────────────────────────────────────────────────
+namespace {
+
+#if ST_HAS_TREE_SITTER
+/// 字节偏移 → 行列（tree-sitter 的 `TSInputEdit` 同时要行列）。
+///
+/// 为何不能只给字节：`ts_tree_edit` 用行列更新节点的 **point** 字段
+/// （`Node::range()` 直接取它）。只改字节会让范围信息与字节偏移不一致——
+/// 症状是"着色位置对、但报错行号错"，很难归因。
+auto point_at(std::string_view text, std::size_t byte) -> TSPoint {
+  TSPoint point{0, 0};
+  const std::size_t limit = std::min(byte, text.size());
+  for (std::size_t index = 0; index < limit; ++index) {
+    if (text[index] == '\n') {
+      ++point.row;
+      point.column = 0;
+    } else {
+      ++point.column;
+    }
+  }
+  return point;
+}
+#endif
+
+}  // namespace
+
+auto parse_incremental(const Language& language, std::string_view old_text,
+                       std::string_view new_text, Edit edit, const Tree& previous) -> Tree {
+#if ST_HAS_TREE_SITTER
+  // 前置条件不满足就直接全量——**不静默算出错误结果**。
+  //
+  // `ts_tree_edit` 对违反不变量的编辑"可能产生无意义的结果"（api.h 原话）。
+  // 那种错误极难查：树看着正常、着色却莫名少一段。宁肯退全量。
+  const bool sane = edit.start <= edit.old_end && edit.start <= new_text.size() &&
+                    edit.old_end <= old_text.size() && edit.new_end <= new_text.size() &&
+                    edit.new_end >= edit.start;
+  if (!sane || !previous.valid() || previous.impl_ == nullptr ||
+      previous.impl_->tree == nullptr || language.raw_ == nullptr) {
+    return parse(language, new_text);
+  }
+
+  // 源码副本更新：老树没有源码概念，本包自己维护。
+  // 用编辑区间把它拼成新文本——这同时是一次一致性校验（长度对不上就说明 edit 是错的）。
+  std::string merged;
+  merged.reserve(new_text.size());
+  merged.append(old_text.substr(0, edit.start));
+  merged.append(new_text.substr(edit.start, edit.new_end - edit.start));
+  merged.append(old_text.substr(edit.old_end));
+  if (merged != new_text) {
+    // `edit` 与两份文本对不上（调用方算错了）。**退全量**并让源码取正确的那份。
+    return parse(language, new_text);
+  }
+
+  // 复制旧树再编辑：`ts_tree_edit` 会原地改树，直接改 `previous` 会让调用方
+  // 手里那棵树也变——而它可能还要用于别处（如上一帧的着色结果）。
+  TSTree* edited = ts_tree_copy(previous.impl_->tree);
+  if (edited == nullptr) return parse(language, new_text);
+
+  TSInputEdit ts_edit{};
+  ts_edit.start_byte = static_cast<std::uint32_t>(edit.start);
+  ts_edit.old_end_byte = static_cast<std::uint32_t>(edit.old_end);
+  ts_edit.new_end_byte = static_cast<std::uint32_t>(edit.new_end);
+  ts_edit.start_point = point_at(old_text, edit.start);
+  ts_edit.old_end_point = point_at(old_text, edit.old_end);
+  ts_edit.new_end_point = point_at(new_text, edit.new_end);
+  ts_tree_edit(edited, &ts_edit);
+
+  // 带旧树解析：tree-sitter 会复用未受影响的部分，只重解编辑点附近。
+  TSParser* parser = ts_parser_new();
+  if (parser == nullptr) {
+    ts_tree_delete(edited);
+    return parse(language, new_text);
+  }
+  if (!ts_parser_set_language(parser, static_cast<const TSLanguage*>(language.raw_))) {
+    ts_parser_delete(parser);
+    ts_tree_delete(edited);
+    return parse(language, new_text);
+  }
+
+  // 源码指针必须活到 parse 返回：用局部 `merged`（已在上面校验与 new_text 相等）。
+  TSInput input{};
+  input.payload = &merged;
+  input.read = [](void* payload, std::uint32_t byte_index, TSPoint position,
+                  std::uint32_t* bytes_read) -> const char* {
+    (void)position;
+    const auto* text = static_cast<const std::string*>(payload);
+    if (byte_index >= text->size()) {
+      *bytes_read = 0;
+      return nullptr;
+    }
+    *bytes_read = static_cast<std::uint32_t>(text->size() - byte_index);
+    return text->data() + byte_index;
+  };
+  input.encoding = TSInputEncodingUTF8;
+
+  TSTree* reparsed = ts_parser_parse(parser, edited, input);
+  ts_parser_delete(parser);
+  ts_tree_delete(edited);   // `ts_parser_parse` 的返回值是新的引用，旧的不再需要
+
+  if (reparsed == nullptr) return parse(language, new_text);
+
+  auto impl = std::make_shared<TreeImpl>();
+  impl->tree = reparsed;
+  impl->language = static_cast<const TSLanguage*>(language.raw_);
+  impl->language_name = std::string{language.name_};
+  impl->source = std::move(merged);
+
+  Tree result;
+  result.impl_ = std::move(impl);
+  return result;
+#else
+  (void)old_text;
+  (void)edit;
+  (void)previous;
+  return parse(language, new_text);
+#endif
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // Tree
 // ─────────────────────────────────────────────────────────────────────
@@ -404,9 +525,11 @@ auto Node::next_sibling() const -> Node {
 // ─────────────────────────────────────────────────────────────────────
 // lexical_spans —— 把语法树里“结构才有定论”的片段取出来
 // ─────────────────────────────────────────────────────────────────────
-auto lexical_spans(const Language& language, std::string_view source) -> std::vector<Span> {
+namespace {
+
+/// 从**已有树**里抽关键片段（lexical_spans 两个重载的共同实现）。
+auto spans_of(const Tree& tree) -> std::vector<Span> {
   std::vector<Span> spans;
-  const auto tree = parse(language, source);
   if (!tree.valid()) return spans;
 
   // 只取这几类：它们的边界**词法器容易判错**（多行字符串、原始字符串、
@@ -437,5 +560,13 @@ auto lexical_spans(const Language& language, std::string_view source) -> std::ve
             [](const Span& lhs, const Span& rhs) { return lhs.begin < rhs.begin; });
   return spans;
 }
+
+}  // namespace
+
+auto lexical_spans(const Language& language, std::string_view source) -> std::vector<Span> {
+  return spans_of(parse(language, source));
+}
+
+auto lexical_spans(const Tree& tree) -> std::vector<Span> { return spans_of(tree); }
 
 }  // namespace st::treesitter

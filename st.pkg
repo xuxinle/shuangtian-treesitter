@@ -69,6 +69,23 @@
       ],
       "//lang": "C++ 语法包（验证原始字符串/嵌套注释）",
       "//deps": "  git clone --depth 1 -b v0.23.4 https://github.com/tree-sitter/tree-sitter-cpp tree-sitter-cpp"
+    },
+    "incremental": {
+      "kind": "executable",
+      "sources": [
+        "examples/incremental.cpp"
+      ],
+      "//": "验证增量解析：逐节点等价 + 实测提速。",
+      "optional_sources": [
+        "tree-sitter-cpp/src/parser.c",
+        "tree-sitter-cpp/src/scanner.c"
+      ],
+      "optional_include_dirs": [
+        "tree-sitter-cpp/src"
+      ],
+      "libraries": [
+        "st_treesitter"
+      ]
     }
   }
 }

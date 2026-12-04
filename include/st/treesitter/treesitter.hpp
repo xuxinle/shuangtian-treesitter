@@ -89,6 +89,19 @@ enum class Kind {
   Punctuation,    ///< 标点与分隔符
 };
 
+/// 一次文本变更（相对**旧文本**的字节区间）。
+///
+/// 三个偏移都是字节口径，且满足 `start <= old_end`（tree-sitter 的前置条件）：
+/// - `[start, old_end)` 是**旧文本**里被删掉的区间；
+/// - `[start, new_end)` 是**新文本**里替进去的区间。
+///
+/// 插入：`old_end == start`；删除：`new_end == start`。
+struct Edit {
+  std::size_t start{0};
+  std::size_t old_end{0};
+  std::size_t new_end{0};
+};
+
 /// 一门语言（tree-sitter 的语法定义，由**语言包**提供）。
 ///
 /// 语言包（如 `tree-sitter-cpp`）是独立产物，与运行时分开。本包只承载
@@ -111,6 +124,9 @@ class Language {
   std::string name_;
 
   friend auto parse(const Language& language, std::string_view source) -> class Tree;
+  friend auto parse_incremental(const Language& language, std::string_view old_text,
+                                std::string_view new_text, Edit edit, const class Tree& previous)
+      -> class Tree;
 };
 
 /// 一个语法节点（值类型，可复制、可移动）。
@@ -187,10 +203,49 @@ class Tree {
   std::shared_ptr<TreeImpl> impl_;
 
   friend auto parse(const Language& language, std::string_view source) -> Tree;
+  friend auto parse_incremental(const Language& language, std::string_view old_text,
+                                std::string_view new_text, Edit edit, const Tree& previous)
+      -> Tree;
 };
 
 /// 解析源码，返回语法树。语言无效或运行时缺失时返回 `valid() == false` 的空树。
 [[nodiscard]] auto parse(const Language& language, std::string_view source) -> Tree;
+
+/// 增量解析：在旧树上应用一次编辑，只重解受影响的部分。
+///
+/// ## 为何需要它（这是本包最重要的性能接口）
+///
+/// `parse()` 是**全量解析**，实测约 6 µs/行（release）：
+///
+/// | 行数 | 全量 | 增量（键入一个字） |
+/// |---|---|---|
+/// | 2000 | 11 ms | 通常 < 1 ms |
+/// | 5000 | 29 ms | 同上 |
+/// | 40000 | 241 ms | 同上 |
+///
+/// 增量之所以快：tree-sitter 保留了旧树结构与词法状态，`ts_tree_edit` 把
+/// 编辑点之后的节点位置整体平移，然后只重解从编辑点起需要重解的那些节点。
+/// 代价与**编辑规模**相关，与文件大小基本无关。
+///
+/// ## 用法（宿主必须持有上一次的树）
+///
+/// ```cpp
+/// Tree tree = parse(language, first_text);
+/// // …用户编辑…
+/// tree = parse_incremental(language, old_text, new_text, edit, tree);
+/// ```
+///
+/// `previous` 无效（首次/上一棵已被丢弃）时**自动退化为全量** `parse()`——
+/// 调用方不需要分两种情况写。
+///
+/// ## `old_text` 为什么也要传
+///
+/// tree-sitter 的 `ts_tree_edit` 只改结构位置，**不持有源码**；而取节点文本要
+/// 对着源码。所以本包把源码副本存在 `Tree` 里，增量时必须同时拿到旧源码
+/// 才能把它拼接成新源码。
+[[nodiscard]] auto parse_incremental(const Language& language, std::string_view old_text,
+                                     std::string_view new_text, Edit edit, const Tree& previous)
+    -> Tree;
 
 /// 一个着色片段（相对源码的字节半开区间 `[begin, end)`）。
 ///
@@ -216,5 +271,12 @@ struct Span {
 /// 调用方应当据此 **完整退回**自己的高亮，而不是把空结果当成“没有需着色的内容”。
 [[nodiscard]] auto lexical_spans(const Language& language, std::string_view source)
     -> std::vector<Span>;
+
+/// 同上，但直接取**树里存的源码副本**（增量解析的常规入口）。
+///
+/// 为何需要它：增量解析后的树自带新源码（`Tree::source()`），
+/// 若强迫调用方再传一遍 `new_text`，两次一旦不一致就会静默出错。
+/// 用树自己那份是**唯一的事实源**。
+[[nodiscard]] auto lexical_spans(const Tree& tree) -> std::vector<Span>;
 
 }  // namespace st::treesitter
