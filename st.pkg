@@ -1,0 +1,74 @@
+{
+  "shuangtian_pkg_format": 1,
+  "name": "st-treesitter",
+  "version": "0.1.0",
+  "kind": "library",
+  "cxx_standard": 23,
+  "//framework": "霜天框架。默认指向与 gebai 仓库相邻的位置；\n本地构建前按你的目录结构调整，或让引用本包的工程传入自己的 framework。",
+  "framework": {
+    "path": "../gebai/shuangtian"
+  },
+  "include_dirs": [
+    "include"
+  ],
+  "sources": [
+    "src/*.cpp"
+  ],
+  "//dependencies": "tree-sitter 运行时。**获取代码是使用者的事**（git clone / 手工解压），\n包管理只负责解析版本、锁版、校验、接进构建。\n\n默认约定：把它 clone 到本仓库旁边的 `tree-sitter/`：\n  git clone --depth 1 -b v0.27.2 https://github.com/tree-sitter/tree-sitter tree-sitter\n\n换个位置也可以——改下面的 `location` 即可（绝对路径也支持）。\n\n为何不用 http 源：框架 HTTP 客户端目前只认明文 http://（TLS 未接入），\n而 GitHub 只提供 https。",
+  "dependencies": [
+    {
+      "name": "tree-sitter",
+      "version": "^0.27",
+      "source": {
+        "kind": "path",
+        "location": "tree-sitter"
+      }
+    }
+  ],
+  "//tests": "用例在 tests/ 下——包作者视角：这个库要能自己证明自己对。",
+  "tests": [
+    "tests/*_test.cpp"
+  ],
+  "targets": {
+    "st_treesitter": {
+      "kind": "library",
+      "//": "库产物（静态库）。消费者把它当依赖引用时，链接它即可。"
+    },
+    "smoke": {
+      "kind": "executable",
+      "sources": [
+        "examples/smoke.cpp"
+      ],
+      "//": "烟测程序：证明依赖能经包管理接进来并真的工作。",
+      "optional_sources": [
+        "tree-sitter-c/src/parser.c"
+      ],
+      "optional_include_dirs": [
+        "tree-sitter-c/src"
+      ],
+      "libraries": [
+        "st_treesitter"
+      ],
+      "//deps": "语言包同样由使用者 clone：\n  git clone --depth 1 -b v0.23.4 https://github.com/tree-sitter/tree-sitter-c tree-sitter-c"
+    },
+    "spans": {
+      "kind": "executable",
+      "sources": [
+        "examples/spans.cpp"
+      ],
+      "//": "验证 lexical_spans 在原始字符串/转义/跨行注释上的正确性。",
+      "optional_sources": [
+        "tree-sitter-cpp/src/parser.c",
+        "tree-sitter-cpp/src/scanner.c"
+      ],
+      "optional_include_dirs": [
+        "tree-sitter-cpp/src"
+      ],
+      "libraries": [
+        "st_treesitter"
+      ],
+      "//lang": "C++ 语法包（验证原始字符串/嵌套注释）",
+      "//deps": "  git clone --depth 1 -b v0.23.4 https://github.com/tree-sitter/tree-sitter-cpp tree-sitter-cpp"
+    }
+  }
+}

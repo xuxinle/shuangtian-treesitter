@@ -1,0 +1,441 @@
+#include "st/treesitter/treesitter.hpp"
+
+#include <algorithm>
+#include <cstddef>
+// force-rebuild-5
+
+// ─────────────────────────────────────────────────────────────────────
+// 依赖探测：tree-sitter 是**可选**依赖（`deps/tree-sitter/`，不入库）。
+//
+// 用 `__has_include` 而不是构建期宏：这样「没拉依赖」与「拉了但没接进构建」
+// 都能正确降级，不需要构建系统额外传 `-DST_HAS_TREE_SITTER`。
+// ─────────────────────────────────────────────────────────────────────
+#if __has_include("tree_sitter/api.h")
+#include "tree_sitter/api.h"
+#define ST_HAS_TREE_SITTER 1
+#else
+#define ST_HAS_TREE_SITTER 0
+#endif
+
+namespace st::treesitter {
+
+auto available() -> bool { return ST_HAS_TREE_SITTER != 0; }
+
+auto version() -> std::string_view { return "0.1.0"; }
+
+// ─────────────────────────────────────────────────────────────────────
+// 跨语言类别映射（`kind()` 的真相）。
+//
+// ## 为什么表长这样
+//
+// tree-sitter 的节点名是**语法包自己起的**，同一个概念在不同语言里名字不同：
+//
+// | 概念 | C/C++ | Python | Rust |
+// |---|---|---|---|
+// | 函数定义 | `function_definition` | `function_definition` | `function_item` |
+// | 注释 | `comment` | `comment` | `line_comment` / `block_comment` |
+// | 字符串 | `string_literal` | `string` | `string_literal` / `raw_string_literal` |
+//
+// 而且**中文命名也会撞**：Python 的 `string` 既可能是字面量也可能是类型注解里的
+// 引用；所以表里没有的项就是 `Other`——宁可少归类，不可错归类（错归类会让高亮
+// 颜色串到不该串的地方，比不染色更难看）。
+//
+// ## 怎么加语言
+//
+// 新加一种语言时：① 把语言包加进 `tools/fetch_deps.py`；② 在本表的
+// `kKindTable` 里补该语言那一段；③ 应用侧一行不改。
+// 名字拿不准时用 `node.type()` 打出来看（不要猜）。
+// ─────────────────────────────────────────────────────────────────────
+namespace {
+
+struct KindEntry {
+  std::string_view language;   ///< `"c"` / `"cpp"` / `"python"`；空串 = 对所有语言生效
+  std::string_view type_name;  ///< tree-sitter 的节点类型名
+  Kind kind;
+};
+
+// 顺序无关；同名冲突时**先匹配到者胜**（语言特定项放在通用项之前）。
+constexpr KindEntry kKindTable[] = {
+    // ── 通用（大多数语言都有这些名字）──
+    {"", "comment", Kind::Comment},
+    {"", "line_comment", Kind::Comment},
+    {"", "block_comment", Kind::Comment},
+    {"", "identifier", Kind::Identifier},
+    {"", "number_literal", Kind::Number},
+    {"", "integer_literal", Kind::Number},
+    {"", "float_literal", Kind::Number},
+    {"", "char_literal", Kind::Char},
+    {"", "character", Kind::Char},
+
+    // ── C ──
+    {"c", "string_literal", Kind::String},
+    {"c", "function_definition", Kind::Function},
+    {"c", "call_expression", Kind::Call},
+    {"c", "declaration", Kind::Variable},
+    {"c", "type_identifier", Kind::Type},
+    {"c", "primitive_type", Kind::Type},
+    {"c", "struct_specifier", Kind::Class},
+    {"c", "enum_specifier", Kind::Class},
+    {"c", "union_specifier", Kind::Class},
+    {"c", "preproc_include", Kind::Preprocessor},
+    {"c", "preproc_def", Kind::Preprocessor},
+    {"c", "preproc_ifdef", Kind::Preprocessor},
+    {"c", "preproc_if", Kind::Preprocessor},
+    {"c", "preproc_else", Kind::Preprocessor},
+    {"c", "parameter_declaration", Kind::Parameter},
+    {"c", "field_identifier", Kind::Identifier},
+
+    // ── C++ ──
+    {"cpp", "string_literal", Kind::String},
+    {"cpp", "raw_string_literal", Kind::String},
+    {"cpp", "function_definition", Kind::Function},
+    {"cpp", "call_expression", Kind::Call},
+    {"cpp", "declaration", Kind::Variable},
+    {"cpp", "type_identifier", Kind::Type},
+    {"cpp", "primitive_type", Kind::Type},
+    {"cpp", "class_specifier", Kind::Class},
+    {"cpp", "struct_specifier", Kind::Class},
+    {"cpp", "enum_specifier", Kind::Class},
+    {"cpp", "union_specifier", Kind::Class},
+    {"cpp", "namespace_definition", Kind::Namespace},
+    {"cpp", "preproc_include", Kind::Preprocessor},
+    {"cpp", "preproc_def", Kind::Preprocessor},
+    {"cpp", "preproc_ifdef", Kind::Preprocessor},
+    {"cpp", "preproc_if", Kind::Preprocessor},
+    {"cpp", "preproc_else", Kind::Preprocessor},
+    {"cpp", "preproc_call", Kind::Preprocessor},
+    {"cpp", "parameter_declaration", Kind::Parameter},
+    {"cpp", "field_identifier", Kind::Identifier},
+    {"cpp", "namespace_identifier", Kind::Namespace},
+
+    // ── Python ──
+    {"python", "string", Kind::String},
+    {"python", "function_definition", Kind::Function},
+    {"python", "class_definition", Kind::Class},
+    {"python", "call", Kind::Call},
+    {"python", "assignment", Kind::Variable},
+    {"python", "type", Kind::Type},
+    {"python", "parameters", Kind::Parameter},
+    {"python", "decorator", Kind::Preprocessor},
+
+    // ── Rust ──
+    {"rust", "string_literal", Kind::String},
+    {"rust", "raw_string_literal", Kind::String},
+    {"rust", "function_item", Kind::Function},
+    {"rust", "call_expression", Kind::Call},
+    {"rust", "let_declaration", Kind::Variable},
+    {"rust", "type_identifier", Kind::Type},
+    {"rust", "primitive_type", Kind::Type},
+    {"rust", "struct_item", Kind::Class},
+    {"rust", "enum_item", Kind::Class},
+    {"rust", "trait_item", Kind::Class},
+    {"rust", "mod_item", Kind::Namespace},
+    {"rust", "parameter", Kind::Parameter},
+    {"rust", "attribute_item", Kind::Preprocessor},
+};
+
+/// 查表：先找语言特定项，再退到通项。
+auto lookup_kind(std::string_view language, std::string_view type_name) -> Kind {
+  Kind fallback = Kind::Other;
+  for (const auto& entry : kKindTable) {
+    if (entry.type_name != type_name) continue;
+    if (entry.language.empty()) {
+      if (fallback == Kind::Other) fallback = entry.kind;
+    } else if (entry.language == language) {
+      return entry.kind;        // 语言特定项优先
+    }
+  }
+  return fallback;
+}
+
+}  // namespace
+
+// ─────────────────────────────────────────────────────────────────────
+// 两个 Impl —— 唯一持有 C 类型的地方。
+//
+// `TSNode` 在 api.h 里是**公开字段的结构体**，放进头文件就泄漏了；
+// pimpl 把它挡在 .cpp 里，代价是每个 Node 多一次堆分配——
+// 但 Node 只在遍历时短命存在，用这点换"公共头零 C 类型"是划算的。
+// ─────────────────────────────────────────────────────────────────────
+struct NodeImpl {
+#if ST_HAS_TREE_SITTER
+  TSNode node{};
+#endif
+  // 语言名：`kind()` 查表要靠它区分同名的不同语义
+  // （如 Python 的 `string` 与 C 的 `string_literal`）。
+  std::string language;
+  // 树的引用：让节点比树活得久时不会悬垂（`TSNode` 只是指向树内部的下标，
+  // 树一销毁就全部失效）。
+  std::shared_ptr<const TreeImpl> tree;
+};
+
+struct TreeImpl {
+#if ST_HAS_TREE_SITTER
+  TSTree* tree = nullptr;
+  const TSLanguage* language = nullptr;
+#endif
+  std::string language_name;   ///< 传下给每个 Node（`kind()` 查表用）
+  std::string source;
+
+  ~TreeImpl() {
+#if ST_HAS_TREE_SITTER
+    if (tree != nullptr) ts_tree_delete(tree);
+#endif
+  }
+};
+
+auto Language::from_handle(void* handle, std::string_view name) -> Language {
+  Language language;
+  language.raw_ = handle;
+  language.name_ = std::string{name};
+  return language;
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// parse
+// ─────────────────────────────────────────────────────────────────────
+auto parse(const Language& language, std::string_view source) -> Tree {
+  Tree tree;
+#if ST_HAS_TREE_SITTER
+  if (language.raw_ == nullptr) return tree;      // 语言无效 → 空树
+
+  auto impl = std::make_shared<TreeImpl>();
+  impl->language = static_cast<const TSLanguage*>(language.raw_);
+  impl->language_name = language.name_;
+  impl->source = std::string{source};
+
+  // 源码指针必须活到 tstree 建好（tree-sitter 只读一次、会把需要的东西拷进树）。
+  // 这里用 impl->source 而不是调用方传来的 view——view 可能短命。
+  TSParser* parser = ts_parser_new();
+  if (parser == nullptr) return tree;
+  if (!ts_parser_set_language(parser, impl->language)) {
+    ts_parser_delete(parser);
+    return tree;
+  }
+
+  TSInput input{};
+  // tree-sitter 的 TSInput 用函数指针读源码；这里给一个直接把整个字符串
+  // 递过去的实现（大文件也能工作，因为 tree-sitter 按需索取）。
+  input.payload = &impl->source;
+  input.read = [](void* payload, std::uint32_t byte_index, TSPoint position, std::uint32_t* bytes_read)
+      -> const char* {
+    (void)position;
+    const auto* text = static_cast<const std::string*>(payload);
+    if (byte_index >= text->size()) {
+      *bytes_read = 0;
+      return nullptr;
+    }
+    // 返回从 byte_index 起到结尾的指针；tree-sitter 会在下一个 read 里带新偏移回来。
+    const char* start = text->data() + byte_index;
+    *bytes_read = static_cast<std::uint32_t>(text->size() - byte_index);
+    return start;
+  };
+  input.encoding = TSInputEncodingUTF8;
+
+  impl->tree = ts_parser_parse(parser, nullptr, input);
+  ts_parser_delete(parser);
+
+  if (impl->tree == nullptr) return tree;
+  tree.impl_ = std::move(impl);
+#else
+  (void)language;
+  (void)source;
+#endif
+  return tree;
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Tree
+// ─────────────────────────────────────────────────────────────────────
+Tree::Tree(Tree&&) noexcept = default;
+auto Tree::operator=(Tree&&) noexcept -> Tree& = default;
+Tree::~Tree() = default;
+
+auto Tree::valid() const -> bool { return impl_ != nullptr; }
+
+auto Tree::source() const -> std::string_view {
+  return impl_ != nullptr ? std::string_view{impl_->source} : std::string_view{};
+}
+
+auto Tree::root() const -> Node {
+  if (impl_ == nullptr) return Node{};
+#if ST_HAS_TREE_SITTER
+  auto node_impl = std::make_shared<NodeImpl>();
+  node_impl->node = ts_tree_root_node(impl_->tree);
+  node_impl->language = impl_->language_name;
+  node_impl->tree = impl_;
+  return Node{std::move(node_impl)};
+#else
+  return Node{};
+#endif
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// Node
+// ─────────────────────────────────────────────────────────────────────
+Node::Node(std::shared_ptr<const NodeImpl> impl) : impl_(std::move(impl)) {}
+
+auto Node::valid() const -> bool {
+#if ST_HAS_TREE_SITTER
+  return impl_ != nullptr && ts_node_is_null(impl_->node) == false;
+#else
+  return false;
+#endif
+}
+
+auto Node::type() const -> std::string {
+#if ST_HAS_TREE_SITTER
+  if (!valid()) return {};
+  return std::string{ts_node_type(impl_->node)};
+#else
+  return {};
+#endif
+}
+
+auto Node::kind() const -> Kind {
+#if ST_HAS_TREE_SITTER
+  if (!valid()) return Kind::Other;
+  return lookup_kind(impl_->language, ts_node_type(impl_->node));
+#else
+  // 无依赖时没有节点可归类——但**仍然走一次查表**，
+  // 理由：无依赖构建里 `lookup_kind` 若完全不调用，`-Werror=unused-function`
+  // 会让构建失败（实测）。空类型名只会得到 `Other`，行为正确。
+  return lookup_kind({}, {});
+#endif
+}
+
+auto Node::range() const -> Range {
+#if ST_HAS_TREE_SITTER
+  if (!valid()) return {};
+  const TSPoint start = ts_node_start_point(impl_->node);
+  const TSPoint end = ts_node_end_point(impl_->node);
+  return Range{Point{start.row, start.column}, Point{end.row, end.column}};
+#else
+  return {};
+#endif
+}
+
+auto Node::start_byte() const -> std::uint32_t {
+#if ST_HAS_TREE_SITTER
+  if (!valid()) return 0;
+  return ts_node_start_byte(impl_->node);
+#else
+  return 0;
+#endif
+}
+
+auto Node::text() const -> std::string_view {
+#if ST_HAS_TREE_SITTER
+  if (!valid() || impl_->tree == nullptr) return {};
+  const std::string& source = impl_->tree->source;
+  const std::uint32_t start = ts_node_start_byte(impl_->node);
+  const std::uint32_t end = ts_node_end_byte(impl_->node);
+  if (start >= source.size() || end > source.size() || start > end) return {};
+  return std::string_view{source}.substr(start, end - start);
+#else
+  return {};
+#endif
+}
+
+auto Node::named_child_count() const -> std::uint32_t {
+#if ST_HAS_TREE_SITTER
+  if (!valid()) return 0;
+  return ts_node_named_child_count(impl_->node);
+#else
+  return 0;
+#endif
+}
+
+auto Node::named_children() const -> std::vector<Node> {
+  std::vector<Node> children;
+#if ST_HAS_TREE_SITTER
+  if (!valid()) return children;
+  const std::uint32_t count = ts_node_named_child_count(impl_->node);
+  children.reserve(count);
+  for (std::uint32_t index = 0; index < count; ++index) {
+    auto child_impl = std::make_shared<NodeImpl>();
+    child_impl->node = ts_node_named_child(impl_->node, index);
+    child_impl->language = impl_->language;
+    child_impl->language = impl_->language;
+  child_impl->tree = impl_->tree;
+    children.push_back(Node{std::move(child_impl)});
+  }
+#else
+  (void)children;
+#endif
+  return children;
+}
+
+auto Node::child_by_field(std::string_view field) const -> Node {
+#if ST_HAS_TREE_SITTER
+  if (!valid()) return Node{};
+  const std::string name{field};
+  const TSFieldId id = ts_language_field_id_for_name(
+      ts_node_language(impl_->node), name.c_str(), static_cast<std::uint32_t>(name.size()));
+  if (id == 0) return Node{};
+  const TSNode child = ts_node_child_by_field_id(impl_->node, id);
+  if (ts_node_is_null(child)) return Node{};
+  auto child_impl = std::make_shared<NodeImpl>();
+  child_impl->node = child;
+  child_impl->language = impl_->language;
+  child_impl->tree = impl_->tree;
+  return Node{std::move(child_impl)};
+#else
+  (void)field;
+  return Node{};
+#endif
+}
+
+auto Node::next_sibling() const -> Node {
+#if ST_HAS_TREE_SITTER
+  if (!valid()) return Node{};
+  const TSNode sibling = ts_node_next_named_sibling(impl_->node);
+  if (ts_node_is_null(sibling)) return Node{};
+  auto sibling_impl = std::make_shared<NodeImpl>();
+  sibling_impl->node = sibling;
+  sibling_impl->language = impl_->language;
+  sibling_impl->tree = impl_->tree;
+  return Node{std::move(sibling_impl)};
+#else
+  return Node{};
+#endif
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// lexical_spans —— 把语法树里“结构才有定论”的片段取出来
+// ─────────────────────────────────────────────────────────────────────
+auto lexical_spans(const Language& language, std::string_view source) -> std::vector<Span> {
+  std::vector<Span> spans;
+  const auto tree = parse(language, source);
+  if (!tree.valid()) return spans;
+
+  // 只取这几类：它们的边界**词法器容易判错**（多行字符串、原始字符串、
+  // 嵌套块注释、转义引号）。关键字/标识符用现成词法器更便宜，不必走这里。
+  const auto interesting = [](Kind kind) {
+    return kind == Kind::Comment || kind == Kind::String || kind == Kind::Number ||
+           kind == Kind::Char;
+  };
+
+  // 深度优先：**先收父、再不下钻**——字符串里的转义序列、注释里的数字
+  // 不该各自再染一次（嵌套区间会让调用方画出错误边界）。
+  const auto walk = [&](const Node& node, auto&& self) -> void {
+    if (!node.valid()) return;
+    const auto kind = node.kind();
+    if (interesting(kind)) {
+      // 用字节偏移而不是行列：着色要的就是字节口径
+      //（`text()` 的长度即字节长度，区间 = [start_byte, start_byte+len)）。
+      const std::string_view text = node.text();
+      const std::size_t begin = static_cast<std::size_t>(node.start_byte());
+      spans.push_back(Span{kind, begin, begin + text.size()});
+      return;   // 不再下钻：整段已被父节点覆盖
+    }
+    for (const auto& child : node.named_children()) self(child, self);
+  };
+  walk(tree.root(), walk);
+
+  std::sort(spans.begin(), spans.end(),
+            [](const Span& lhs, const Span& rhs) { return lhs.begin < rhs.begin; });
+  return spans;
+}
+
+}  // namespace st::treesitter

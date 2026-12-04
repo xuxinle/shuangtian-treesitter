@@ -1,0 +1,16 @@
+{
+  "lock_version": 1,
+  "packages": [
+    {
+      "name": "tree-sitter",
+      "version": "0.27.0",
+      "source": {
+        "kind": "path",
+        "location": "tree-sitter"
+      },
+      "sha256": "",
+      "dependencies": []
+    }
+  ],
+  "build_fingerprint": "d44745a3aaa783ce468eae3e21e6dfd8785766592ff184fe209e5856d52b0ba8"
+}
