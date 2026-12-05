@@ -97,6 +97,24 @@
       "libraries": [
         "st_treesitter"
       ]
+    },
+    "semantic": {
+      "kind": "executable",
+      "sources": [
+        "examples/semantic.cpp"
+      ],
+      "//": "验证 semantic_spans：逐点断言截图里那些「词法器判不出来」的位置都对了。",
+      "optional_sources": [
+        "tree-sitter-cpp/src/parser.c",
+        "tree-sitter-cpp/src/scanner.c"
+      ],
+      "optional_include_dirs": [
+        "tree-sitter-cpp/src",
+        "tree-sitter/lib/include"
+      ],
+      "libraries": [
+        "st_treesitter"
+      ]
     }
   }
 }

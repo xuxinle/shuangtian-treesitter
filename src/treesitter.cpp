@@ -88,10 +88,33 @@ constexpr KindEntry kKindTable[] = {
     // ── C++ ──
     {"cpp", "string_literal", Kind::String},
     {"cpp", "raw_string_literal", Kind::String},
+    // `#include <string>` 的 `<string>` 是 **system_lib_string**（不是 string_literal）。
+    // 漏了这一条，整行只会命中 `preproc_include` → 全行一个颜色，
+    // 而 VSCode 会把 `#include` 与 `<string>` 分开染。实测就栽在这里。
+    {"cpp", "system_lib_string", Kind::String},
+    {"c", "system_lib_string", Kind::String},
+    {"cpp", "string_content", Kind::String},
+    {"cpp", "concatenated_string", Kind::String},
     {"cpp", "function_definition", Kind::Function},
     {"cpp", "call_expression", Kind::Call},
-    {"cpp", "declaration", Kind::Variable},
+    // `declaration` **不映射**到 Variable：它覆盖整条声明（`std::uint32_t max_frames{0};`），
+    // 染色会盖掉里面的 `type_identifier`（`uint32_t`）与初始化器。
+    // 让内层节点自己表态——`field_identifier` / `identifier` 的父链会告诉我们它是变量。
     {"cpp", "type_identifier", Kind::Type},
+    // `std::uint32_t` 里的 `std` / `st::app` 里的 `st`：限定名的名字段。
+    // VSCode 把限定名整体按类型/命名空间色染（`entity.name.type` /
+    // `entity.name.namespace`），所以这里也归到 Type——不映射的话它落到 Other，
+    // 只有内层 Identifier 走过一遍（而 Identifier 不输出）⇒ 只剩 `uint32_t`
+    // 有颜色、`std` 是黑的，与 VSCode 一眼可辨。
+    {"cpp", "namespace_identifier", Kind::Type},
+    // 结构体字段名（`max_frames`）：VSCode 的 `variable.other.member` 默认
+    // 与正文同色，所以**故意不映射**——落到 Other 就不会被着色。
+    // （旧行把 `field_identifier` 映射成 Identifier 只影响 c 语言段，这里不动。）
+    // `[[nodiscard]]` / `[[deprecated]]`：VSCode 染成关键字色。
+    // dump 里是 `attribute` → `identifier`，不映射只有 Identifier（不输出）。
+    {"cpp", "attribute", Kind::Keyword},
+    {"cpp", "attribute_declaration", Kind::Keyword},
+    {"cpp", "attribute_specifier", Kind::Keyword},
     {"cpp", "primitive_type", Kind::Type},
     {"cpp", "class_specifier", Kind::Class},
     {"cpp", "struct_specifier", Kind::Class},
@@ -568,5 +591,229 @@ auto lexical_spans(const Language& language, std::string_view source) -> std::ve
 }
 
 auto lexical_spans(const Tree& tree) -> std::vector<Span> { return spans_of(tree); }
+
+namespace {
+
+/// 哪些类别值得输出（默认主题里会染色、且词法器判不准的）。
+///
+/// 不收 `Identifier`：它是**大多数**节点，全收会得到几千条无效的 span，
+/// 而它的默认色就是普通前景色——输出了也是白忙。
+/// 不收 `Other`：`type()` 未归类，输出也不知染成什么色。
+[[nodiscard]] auto semantic_interesting(Kind kind) -> bool {
+  switch (kind) {
+    case Kind::Comment:
+    case Kind::String:
+    case Kind::Char:
+    case Kind::Number:
+    case Kind::Keyword:
+    case Kind::Type:
+    case Kind::Function:
+    case Kind::Call:
+    case Kind::Class:
+    case Kind::Namespace:
+    case Kind::Preprocessor:
+    case Kind::Operator:
+    case Kind::Punctuation:
+    case Kind::Constant:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/// 声明类节点里，颜色应该落在**名字子节点**上。
+///
+/// ## 为何不能直接给整声明着色
+///
+/// tree-sitter 的 `function_definition` 覆盖**整个函数**（从 `auto` 到闭包 `}`），
+/// `class_specifier` 覆盖**整个类体**。直接用它着色 = 整块刷成一种颜色。
+///
+/// VSCode 的语义着色染的是**名字**：`struct` 一个颜色、`CommonOptions` 一个颜色。
+/// 所以这里把声明节点换成“指向名字子节点”的条目。
+struct NameTarget {
+  const char* field;   ///< 名字所在字段。
+  Kind kind;           ///< 该名字应该染成什么。
+};
+
+[[nodiscard]] auto name_target_for(Kind kind) -> const NameTarget* {
+  static constexpr NameTarget kTargets[] = {
+      {"declarator", Kind::Function},
+      {"name", Kind::Class},
+      {"name", Kind::Namespace},
+      {"declarator", Kind::Variable},
+      {"declarator", Kind::Parameter},
+  };
+  switch (kind) {
+    case Kind::Function: return &kTargets[0];
+    case Kind::Class: return &kTargets[1];
+    case Kind::Namespace: return &kTargets[2];
+    case Kind::Variable: return &kTargets[3];
+    case Kind::Parameter: return &kTargets[4];
+    default: return nullptr;
+  }
+}
+
+/// 从 `declarator` 里剥出真正的名字节点。
+///
+/// ## 为何必须往下剥
+///
+/// cpp 的 `function_declarator` 覆盖 `parse_common_options(int argc) -> Status`
+/// ——**整个**声明子，包括参数表与返回类型。直接给它染函数色，
+/// 参数类型与返回类型就全被盖掉（实测：`Status` 变成 Variable 色）。
+///
+/// 函数指针/数组声明还会多套几层，所以这里做**循环剥壳**而不是固定层数。
+[[nodiscard]] auto unwrap_declarator(const Node& node) -> Node {
+  Node current = node;
+  // 壳的层数有限（实测最多 3 层），用上限防止畸形语法死循环。
+  for (int depth = 0; depth < 8 && current.valid(); ++depth) {
+    const std::string_view type = current.type();
+    const bool is_shell = type == "function_declarator" || type == "pointer_declarator" ||
+                          type == "reference_declarator" || type == "array_declarator" ||
+                          type == "parenthesized_declarator";
+    if (!is_shell) return current;
+    const auto inner = current.child_by_field("declarator");
+    if (!inner.valid()) return current;
+    current = inner;
+  }
+  return current;
+}
+
+/// 调用表达式的被调名字：限定名/成员表达式只取**最右一段**。
+///
+/// `obj.method()` 该染 `method`，把 `obj` 也染成函数色就错了。
+[[nodiscard]] auto call_name_node(const Node& callee) -> Node {
+  if (!callee.valid()) return callee;
+  const std::string_view type = callee.type();
+  if (type == "qualified_identifier" || type == "field_expression" ||
+      type == "template_function" || type == "scoped_identifier") {
+    const auto named = callee.child_by_field("name");
+    if (named.valid()) return named;
+    const auto children = callee.named_children();
+    for (auto iterator = children.rbegin(); iterator != children.rend(); ++iterator) {
+      if (iterator->kind() == Kind::Identifier) return *iterator;
+    }
+  }
+  return callee;
+}
+
+}  // namespace
+
+auto semantic_spans(const Tree& tree) -> std::vector<Span> {
+  std::vector<Span> spans;
+  if (!tree.valid()) return spans;
+
+  const auto push_node = [&spans](const Node& node, Kind kind) {
+    if (!node.valid()) return;
+    const std::string_view text = node.text();
+    if (text.empty()) return;
+    const std::size_t begin = static_cast<std::size_t>(node.start_byte());
+    spans.push_back(Span{kind, begin, begin + text.size()});
+  };
+
+  // 深度优先，但**只对叶子级语义节点着色**：
+  //
+  // · 声明类（函数/类/命名空间/变量/参数）→ 换成它们的名字子节点；
+  // · 其余值得输出的类别 → 原样输出，并且**不再下钻**
+  //   （字符串里的转义、注释里的数字不该各自再染一次）。
+  const auto walk = [&](const Node& node, auto&& self) -> void {
+    if (!node.valid()) return;
+    const Kind kind = node.kind();
+
+    if (kind == Kind::Call) {
+      // 只染名字那段：整体 `foo(a, b)` 染成函数色会让参数也变色。
+      push_node(call_name_node(node.child_by_field("function")), Kind::Call);
+      // 参数里还有嵌套调用（`f(g(x))`），继续下钻。
+      for (const auto& child : node.named_children()) self(child, self);
+      return;
+    }
+
+    // ## 函数声明子的名字
+    //
+    // `function_declarator` 覆盖 `parse_common_options(int argc) -> Status`——**整段**。
+    // 而 `declaration` 若映射到某个 Kind 会把函数名与返回类型全盖掉。
+    //
+    // 所以这里**按节点类型**识别它：剥壳后只染名字那一小段。
+    // 这也覆盖了 `[[nodiscard]] auto f() -> Status;` 这种**声明而非定义**的形态
+    // （它没有 `function_definition` 包裹，只有 `declaration`）。
+    if (node.type() == "function_declarator") {
+      const Node name = unwrap_declarator(node);
+      const std::string_view name_type = name.valid() ? name.type() : std::string_view{};
+      const bool is_plain_name = name_type == "identifier" || name_type == "field_identifier";
+      if (is_plain_name) push_node(name, Kind::Function);
+      // 参数表与返回类型里的语义节点（`int`、`Status`、默认值）还要过一遍。
+      for (const auto& child : node.named_children()) {
+        if (is_plain_name && child.start_byte() == name.start_byte()) continue;
+        self(child, self);
+      }
+      return;
+    }
+
+    if (const NameTarget* target = name_target_for(kind); target != nullptr) {
+      // 名字节点：`name` 字段直接用；`declarator` 要剥壳（见 `unwrap_declarator`）。
+      Node name = node.child_by_field(target->field);
+      if (name.valid() && std::string_view{target->field} == "declarator") {
+        name = unwrap_declarator(name);
+      }
+      if (name.valid()) {
+        // 名字之前/之后（`const`、参数表、返回类型）里面各有语义节点，要过一遍。
+        for (const auto& child : node.named_children()) {
+          if (child.start_byte() == name.start_byte()) continue;
+          self(child, self);
+        }
+        // **只染名字那一段**，不是整个声明子。
+        push_node(name, target->kind);
+        return;
+      }
+      // 拿不到名字字段（某些语法形态）→ 退一步下钻找。
+    }
+
+    if (kind == Kind::Preprocessor) {
+      // ## 预处理行**不整行**着色
+      //
+      // `preproc_include` 覆盖 `#include <string>` 整行。直接给它着色 = 整行一色，
+      // 而 VSCode 是 `#include` 一个色、`<string>` 又一个色。
+      //
+      // 所以这里只染**指令词本身**（`#include`/`#define`/`#if`），
+      // 行内其余部分（头文件名、宏名、表达式）交给内层节点自己表态。
+      const std::string_view text = node.text();
+      if (!text.empty()) {
+        std::size_t end = 0;
+        // `#` 后面跟着的字母序列（允许 `#  include` 这种带空白的写法）。
+        while (end < text.size() && (text[end] == '#' || text[end] == ' ' || text[end] == '\t')) {
+          ++end;
+        }
+        while (end < text.size() &&
+               ((text[end] >= 'a' && text[end] <= 'z') || (text[end] >= 'A' && text[end] <= 'Z') ||
+                text[end] == '_')) {
+          ++end;
+        }
+        const std::size_t begin = static_cast<std::size_t>(node.start_byte());
+        if (end > 0) spans.push_back(Span{Kind::Preprocessor, begin, begin + end});
+      }
+      // 内层节点（`system_lib_string`、宏名、条件表达式）各自染。
+      for (const auto& child : node.named_children()) self(child, self);
+      return;
+    }
+
+    if (semantic_interesting(kind)) {
+      push_node(node, kind);
+      return;   // 不再下钻：整段已被父节点覆盖
+    }
+    for (const auto& child : node.named_children()) self(child, self);
+  };
+  walk(tree.root(), walk);
+
+  // 排序：按起点升序；**同起点时大区间在前**（父先于子）。
+  //
+  // 为何这样排：`#include <string>` 同时命中 `Preprocessor`（整行）与
+  // 内层的 `String`（`<string>`）。调用方按序应用时，**后写的赢**——
+  // 于是小区间（内层）排在后面就能盖掉外层，这正是我们要的：
+  // `#include` 保持预处理色，`<string>` 单独成为字符串色。
+  std::sort(spans.begin(), spans.end(), [](const Span& lhs, const Span& rhs) {
+    if (lhs.begin != rhs.begin) return lhs.begin < rhs.begin;
+    return (lhs.end - lhs.begin) > (rhs.end - rhs.begin);
+  });
+  return spans;
+}
 
 }  // namespace st::treesitter
