@@ -63,6 +63,7 @@ auto kind_name(st::treesitter::Kind kind) -> const char* {
     case st::treesitter::Kind::Keyword: return "Keyword";
     case st::treesitter::Kind::Identifier: return "Identifier";
     case st::treesitter::Kind::Type: return "Type";
+    case st::treesitter::Kind::PrimitiveType: return "PrimitiveType";
     case st::treesitter::Kind::Function: return "Function";
     case st::treesitter::Kind::Call: return "Call";
     case st::treesitter::Kind::Variable: return "Variable";
@@ -105,6 +106,36 @@ void expect_kind(const std::vector<st::treesitter::Span>& spans, std::string_vie
   std::printf("  ✓ %-28s %s\n", what, kind_name(expected));
 }
 
+/// 同 `expect_kind`，但用 `anchor` 定位、断言锚点首字节处的类别。
+///
+/// 为何需要：`offset_of("int")` 会先在 `std::uint32_t` 里命中 `int` 子串，
+/// 而我们要验的是 `int argc` 里的那个 `int`。用 `"int argc"` 当锚点才能指对。
+void expect_kind_at(const std::vector<st::treesitter::Span>& spans, std::string_view anchor,
+                    st::treesitter::Kind expected, const char* what) {
+  const std::size_t at = offset_of(anchor);
+  if (at == std::string_view::npos) {
+    std::printf("  ✗ %-28s 源码里找不到锚点「%.*s」\n", what, static_cast<int>(anchor.size()),
+                anchor.data());
+    ++failures;
+    return;
+  }
+  const auto* span = span_at(spans, at);
+  if (span == nullptr) {
+    std::printf("  ✗ %-28s 锚点「%.*s」处没有 span 覆盖\n", what,
+                static_cast<int>(anchor.size()), anchor.data());
+    ++failures;
+    return;
+  }
+  if (span->kind != expected) {
+    std::printf("  ✗ %-28s 锚点「%.*s」处是 %s，预期 %s\n", what,
+                static_cast<int>(anchor.size()), anchor.data(), kind_name(span->kind),
+                kind_name(expected));
+    ++failures;
+    return;
+  }
+  std::printf("  ✓ %-28s %s\n", what, kind_name(expected));
+}
+
 /// 断言：这个位置**不该**被任何 span 覆盖（空白、分隔符等）。
 void expect_plain(const std::vector<st::treesitter::Span>& spans, std::size_t at,
                   const char* what) {
@@ -136,6 +167,7 @@ int main() {
   std::printf("共 %zu 条语义 span\n\n", spans.size());
 
   st::treesitter::Kind constexpr kType = st::treesitter::Kind::Type;
+  st::treesitter::Kind constexpr kPrimitive = st::treesitter::Kind::PrimitiveType;
   st::treesitter::Kind constexpr kKeyword = st::treesitter::Kind::Keyword;
   st::treesitter::Kind constexpr kString = st::treesitter::Kind::String;
   st::treesitter::Kind constexpr kNamespace = st::treesitter::Kind::Namespace;
@@ -157,9 +189,21 @@ int main() {
   // ⑦ `uint32_t` —— 限定名里的类型名词
   expect_kind(spans, "uint32_t", kType, "uint32_t 类型名");
   // ⑧ `int` 内建类型
-  expect_kind(spans, "int", kType, "int 内建类型");
+  // 调试：打印 int 所在 span 的**原始节点类型名**
+  {
+    const auto at = offset_of("int argc");
+    std::printf("  [DEBUG] int 偏移 %zu\n", at);
+    for (const auto& sp : spans) {
+      if (sp.begin <= at && at < sp.end) {
+        const std::string piece(kSource.substr(sp.begin, sp.end - sp.begin));
+        std::printf("    span kind=%s range=[%zu,%zu) text=[%s]\n", kind_name(sp.kind), sp.begin,
+                    sp.end, piece.c_str());
+      }
+    }
+  }
+expect_kind_at(spans, "int argc", kPrimitive, "int 内建类型（与用户类型分开）");
   // ⑨ `[[nodiscard]]` 的属性名
-  expect_kind(spans, "nodiscard", kKeyword, "[[nodiscard]] 属性");
+  expect_kind(spans, "nodiscard", kType, "[[nodiscard]] 属性（entity.name 一族）");
 
   std::printf("\n── 关键字交给词法器（tree-sitter 不把它当节点）──\n");
   // tree-sitter 只暴露**命名节点**，`namespace`/`struct`/`auto` 这些是匿名节点，
