@@ -73,7 +73,7 @@ constexpr KindEntry kKindTable[] = {
     {"c", "call_expression", Kind::Call},
     {"c", "declaration", Kind::Variable},
     {"c", "type_identifier", Kind::Type},
-    {"c", "primitive_type", Kind::Type},
+    {"c", "primitive_type", Kind::PrimitiveType},
     {"c", "struct_specifier", Kind::Class},
     {"c", "enum_specifier", Kind::Class},
     {"c", "union_specifier", Kind::Class},
@@ -101,6 +101,9 @@ constexpr KindEntry kKindTable[] = {
     // 染色会盖掉里面的 `type_identifier`（`uint32_t`）与初始化器。
     // 让内层节点自己表态——`field_identifier` / `identifier` 的父链会告诉我们它是变量。
     {"cpp", "type_identifier", Kind::Type},
+    // ⚠ cpp 段的 `primitive_type` 之前**漏了**（只有 c 段有）⇒ `int`/`char`/`bool`
+    // 落到 Other，着色要靠词法器兜底。补上，与 c 段一致。
+    {"cpp", "primitive_type", Kind::PrimitiveType},
     // `std::uint32_t` 里的 `std` / `st::app` 里的 `st`：限定名的名字段。
     // VSCode 把限定名整体按类型/命名空间色染（`entity.name.type` /
     // `entity.name.namespace`），所以这里也归到 Type——不映射的话它落到 Other，
@@ -110,12 +113,12 @@ constexpr KindEntry kKindTable[] = {
     // 结构体字段名（`max_frames`）：VSCode 的 `variable.other.member` 默认
     // 与正文同色，所以**故意不映射**——落到 Other 就不会被着色。
     // （旧行把 `field_identifier` 映射成 Identifier 只影响 c 语言段，这里不动。）
-    // `[[nodiscard]]` / `[[deprecated]]`：VSCode 染成关键字色。
-    // dump 里是 `attribute` → `identifier`，不映射只有 Identifier（不输出）。
-    {"cpp", "attribute", Kind::Keyword},
-    {"cpp", "attribute_declaration", Kind::Keyword},
-    {"cpp", "attribute_specifier", Kind::Keyword},
-    {"cpp", "primitive_type", Kind::Type},
+    // `[[nodiscard]]`：实测 VSCode 2026 浅色里它是**青绿**（与类型名同色），
+    // 而不是关键字红。它属于 `entity.name` 一族，所以在 Kind 上用 Type。
+    {"cpp", "attribute", Kind::Type},
+    {"cpp", "attribute_declaration", Kind::Type},
+    {"cpp", "attribute_specifier", Kind::Type},
+    {"cpp", "primitive_type", Kind::PrimitiveType},
     {"cpp", "class_specifier", Kind::Class},
     {"cpp", "struct_specifier", Kind::Class},
     {"cpp", "enum_specifier", Kind::Class},
@@ -607,6 +610,7 @@ namespace {
     case Kind::Number:
     case Kind::Keyword:
     case Kind::Type:
+    case Kind::PrimitiveType:
     case Kind::Function:
     case Kind::Call:
     case Kind::Class:

@@ -76,7 +76,15 @@ enum class Kind {
   Number,         ///< 数字字面量
   Keyword,        ///< 关键字与语言内建伪关键字
   Identifier,     ///< 标识符
-  Type,           ///< 类型名
+  Type,           ///< 类型名（含用户定义的类型）
+  /// 内建/原始类型（int/char/ool/oid…）。
+  ///
+  /// 为何要与会 Type 分开：编辑器的主题对两者用**不同颜色**。
+  /// VSCode 的 C++ 语法把 int 标为 storage.type（浅色主题是红），
+  /// 而 CommonOptions 这类用户类型是 ntity.name.type（青绿）。
+  /// 只用一个 Type 就无法复现这个区别——实测：int 会被染成青绿，
+  /// 与基准图不符。
+  PrimitiveType,
   Function,       ///< 函数/方法**定义**（不含调用）
   Call,           ///< 函数/方法调用
   Variable,       ///< 变量声明
